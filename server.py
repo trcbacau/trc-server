@@ -414,7 +414,7 @@ def user_dict(row):
             "role": row["role"]}
 
 
-def ride_dict(conn, row):
+def ride_dict(conn, row, viewer=None):
     ride = {k: row[k] for k in row.keys()}
     # Contract API: câmpurile de rută sunt mereu prezente, null dacă
     # necunoscute (în DB, distance_km = 0 înseamnă necunoscută).
@@ -426,7 +426,15 @@ def ride_dict(conn, row):
     client = conn.execute("SELECT name, phone FROM users WHERE id = ?",
                           (row["client_id"],)).fetchone()
     ride["client_name"] = client["name"] if client else ""
-    ride["client_phone"] = client["phone"] if client else ""
+    # Confidențialitate (cererea lui Lal): numărul CLIENTULUI nu se expune
+    # niciodată șoferului (nici altcuiva prin cursă) — șoferul vorbește cu
+    # clientul doar prin chat-ul din aplicație. Numărul ȘOFERULUI (de lucru)
+    # se expune doar clientului cursei și doar cât cursa e activă
+    # (acceptată/preluare/în cursă), pentru butonul „Sună șoferul".
+    _active = row["status"] in ("accepted", "arrived", "in_progress")
+    _show_driver_phone = bool(_active and viewer
+                              and viewer["id"] == row["client_id"])
+    ride["client_phone"] = ""
     ride["driver_name"] = ""
     ride["driver_phone"] = ""
     ride["driver_car"] = ""
@@ -458,7 +466,7 @@ def ride_dict(conn, row):
                WHERE u.id = ?""", (row["driver_id"],)).fetchone()
         if d:
             ride["driver_name"] = d["name"]
-            ride["driver_phone"] = d["phone"]
+            ride["driver_phone"] = d["phone"] if _show_driver_phone else ""
             ride["driver_car"] = d["car_model"] or ""
             ride["driver_plate"] = d["plate"] or ""
             ride["driver_lat"] = d["lat"]
@@ -740,14 +748,14 @@ class Handler(BaseHTTPRequestHandler):
                    AND status IN ('requested','accepted','arrived','in_progress')
                    ORDER BY id DESC LIMIT 1""", (user["id"],)).fetchone()
             if row:
-                payload["active_ride"] = ride_dict(conn, row)
+                payload["active_ride"] = ride_dict(conn, row, user)
         elif user["role"] == "sofer":
             row = conn.execute(
                 """SELECT * FROM rides WHERE driver_id = ?
                    AND status IN ('accepted','arrived','in_progress')
                    ORDER BY id DESC LIMIT 1""", (user["id"],)).fetchone()
             if row:
-                payload["active_ride"] = ride_dict(conn, row)
+                payload["active_ride"] = ride_dict(conn, row, user)
             else:
                 drv = conn.execute("SELECT online FROM drivers WHERE user_id = ?",
                                    (user["id"],)).fetchone()
@@ -755,7 +763,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = conn.execute(
                         """SELECT * FROM rides WHERE status = 'requested'
                            ORDER BY id ASC LIMIT 20""").fetchall()
-                    payload["pending_requests"] = [ride_dict(conn, r) for r in rows]
+                    payload["pending_requests"] = [ride_dict(conn, r, user) for r in rows]
             payload["driver"] = self._driver_row(conn, user["id"])
         return 200, payload
 
@@ -806,7 +814,7 @@ class Handler(BaseHTTPRequestHandler):
         rows = conn.execute(
             "SELECT * FROM rides WHERE status = 'requested' ORDER BY id ASC LIMIT 20"
         ).fetchall()
-        return 200, {"requests": [ride_dict(conn, r) for r in rows]}
+        return 200, {"requests": [ride_dict(conn, r, user) for r in rows]}
 
     def driver_earnings(self, conn, user):
         self._ensure_driver(conn, user)
@@ -901,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
              now_iso(), now_iso()))
         row = conn.execute("SELECT * FROM rides WHERE id = ?",
                            (cur.lastrowid,)).fetchone()
-        return 201, {"ride": ride_dict(conn, row)}
+        return 201, {"ride": ride_dict(conn, row, user)}
 
     def rides_mine(self, conn, user):
         if user["role"] == "client":
@@ -915,7 +923,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             rows = conn.execute(
                 "SELECT * FROM rides ORDER BY id DESC LIMIT 50").fetchall()
-        return 200, {"rides": [ride_dict(conn, r) for r in rows]}
+        return 200, {"rides": [ride_dict(conn, r, user) for r in rows]}
 
     def _ride_or_404(self, conn, ride_id):
         row = conn.execute("SELECT * FROM rides WHERE id = ?", (ride_id,)).fetchone()
@@ -930,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
             # Șoferii online pot vedea cererile neacceptate.
             if not (user["role"] == "sofer" and row["status"] == "requested"):
                 raise ApiError(403, "Nu aveți acces la această cursă.")
-        return 200, {"ride": ride_dict(conn, row)}
+        return 200, {"ride": ride_dict(conn, row, user)}
 
     def ride_action(self, conn, user, ride_id, action, body):
         row = self._ride_or_404(conn, ride_id)
@@ -1020,7 +1028,7 @@ class Handler(BaseHTTPRequestHandler):
                 (stars, tip, now_iso(), ride_id))
 
         row = self._ride_or_404(conn, ride_id)
-        return 200, {"ride": ride_dict(conn, row)}
+        return 200, {"ride": ride_dict(conn, row, user)}
 
     # -- chat Client <-> Șofer ----------------------------------------------
     CHAT_ACTIVE_STATUSES = ("accepted", "arrived", "in_progress")
@@ -1120,7 +1128,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             rows = conn.execute(
                 "SELECT * FROM rides ORDER BY id DESC LIMIT 100").fetchall()
-        return 200, {"rides": [ride_dict(conn, r) for r in rows]}
+        return 200, {"rides": [ride_dict(conn, r, user) for r in rows]}
 
     def admin_drivers(self, conn, user):
         self.require_role(user, "admin")
