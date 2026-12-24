@@ -285,6 +285,16 @@ def init_db():
                 updated_at TEXT NOT NULL,
                 completed_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ride_id INTEGER NOT NULL REFERENCES rides(id),
+                sender_id INTEGER NOT NULL REFERENCES users(id),
+                sender_role TEXT NOT NULL CHECK (sender_role IN ('client','sofer')),
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_ride_id
+                ON messages(ride_id, id);
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value REAL NOT NULL
@@ -425,6 +435,22 @@ def ride_dict(conn, row):
     # null cât timp cursa nu are șofer sau șoferul nu a trimis GPS.
     ride["driver_lat"] = None
     ride["driver_lng"] = None
+    # Rezumat chat pentru badge-ul de mesaj nou din polling-ul /api/state
+    # (fără să încărcăm mesajele la fiecare verificare de 3 secunde).
+    ride["chat_last_message_id"] = None
+    ride["chat_last_sender_id"] = None
+    ride["chat_last_sender_role"] = None
+    try:
+        last_msg = conn.execute(
+            """SELECT id, sender_id, sender_role FROM messages
+               WHERE ride_id = ? ORDER BY id DESC LIMIT 1""",
+            (row["id"],)).fetchone()
+    except Exception:
+        last_msg = None  # bază veche fără tabela messages (pre-init)
+    if last_msg:
+        ride["chat_last_message_id"] = last_msg["id"]
+        ride["chat_last_sender_id"] = last_msg["sender_id"]
+        ride["chat_last_sender_role"] = last_msg["sender_role"]
     if row["driver_id"]:
         d = conn.execute(
             """SELECT u.name, u.phone, dr.car_model, dr.plate, dr.lat, dr.lng
@@ -583,6 +609,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and action in ("accept", "arrived", "start",
                                                "complete", "cancel", "rate"):
                 return self.ride_action(conn, user, ride_id, action, body)
+            if action == "messages" and method == "GET":
+                return self.messages_list(conn, user, ride_id, query)
+            if action == "messages" and method == "POST":
+                return self.messages_create(conn, user, ride_id, body)
 
         if method == "GET" and path == "/api/admin/stats":
             return self.admin_stats(conn, user)
@@ -991,6 +1021,60 @@ class Handler(BaseHTTPRequestHandler):
 
         row = self._ride_or_404(conn, ride_id)
         return 200, {"ride": ride_dict(conn, row)}
+
+    # -- chat Client <-> Șofer ----------------------------------------------
+    CHAT_ACTIVE_STATUSES = ("accepted", "arrived", "in_progress")
+
+    def _chat_ride(self, conn, user, ride_id):
+        row = self._ride_or_404(conn, ride_id)
+        if user["id"] not in (row["client_id"], row["driver_id"]):
+            raise ApiError(403, "Nu aveți acces la chat-ul acestei curse.")
+        return row
+
+    @staticmethod
+    def _message_dict(row):
+        return {"id": row["id"], "ride_id": row["ride_id"],
+                "sender_id": row["sender_id"],
+                "sender_role": row["sender_role"],
+                "text": row["text"], "created_at": row["created_at"]}
+
+    def messages_list(self, conn, user, ride_id, query):
+        self._chat_ride(conn, user, ride_id)
+        raw_after = (query.get("after") or ["0"])[0]
+        try:
+            after = int(raw_after)
+        except (TypeError, ValueError):
+            raise ApiError(400, "Parametrul „after” este invalid.")
+        if after < 0:
+            raise ApiError(400, "Parametrul „after” este invalid.")
+        rows = conn.execute(
+            """SELECT * FROM messages WHERE ride_id = ? AND id > ?
+               ORDER BY id ASC LIMIT 200""", (ride_id, after)).fetchall()
+        messages = [self._message_dict(r) for r in rows]
+        return 200, {"messages": messages,
+                     "last_message_id": messages[-1]["id"] if messages else after}
+
+    def messages_create(self, conn, user, ride_id, body):
+        row = self._chat_ride(conn, user, ride_id)
+        if row["status"] not in self.CHAT_ACTIVE_STATUSES:
+            raise ApiError(409, "Chat-ul este disponibil doar în timpul cursei, "
+                                "după ce șoferul a acceptat.")
+        # Curățare: fără spații la capete, fără caractere de control
+        # (păstrăm rândurile noi), maxim 500 de caractere.
+        text = str(body.get("text") or "")
+        text = "".join(ch for ch in text
+                       if ch in "\n\t" or ord(ch) >= 32).strip()
+        if not text:
+            raise ApiError(400, "Mesajul este gol.")
+        if len(text) > 500:
+            raise ApiError(400, "Mesajul este prea lung (maxim 500 de caractere).")
+        cur = conn.execute(
+            """INSERT INTO messages(ride_id, sender_id, sender_role, text, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (ride_id, user["id"], user["role"], text, now_iso()))
+        msg = conn.execute("SELECT * FROM messages WHERE id = ?",
+                           (cur.lastrowid,)).fetchone()
+        return 201, {"message": self._message_dict(msg)}
 
     # -- admin --------------------------------------------------------------
     def admin_stats(self, conn, user):
