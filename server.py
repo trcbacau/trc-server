@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+"""
+Server TRC — etapa 1 (backend real, gata de găzduit online mai târziu).
+
+Doar Python 3 standard library + SQLite: fără dependențe externe,
+ca să poată rula pe aproape orice găzduire.
+
+Pornire (dezvoltare locală, codul OTP apare în răspuns, marcat DEV):
+    TRC_DEV=1 python3 server.py
+
+Variabile de mediu:
+    PORT             portul (implicit 8080)
+    HOST             adresa de ascultare (implicit 0.0.0.0)
+    TRC_DB           fișierul bazei de date (implicit trc.db lângă server)
+    TRC_DEV          "1" = mod dezvoltare (cod OTP întors în răspuns;
+                     NU folosiți în producție)
+    TRC_SECRET       secret pentru hash-ul codurilor OTP (schimbați în producție)
+    TRC_ADMIN_PHONES numere de telefon de admin, separate prin virgulă
+                     (în producție, doar ele pot deveni admin)
+"""
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import sqlite3
+import time
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("TRC_DB", os.path.join(BASE_DIR, "trc.db"))
+DEV_MODE = os.environ.get("TRC_DEV") == "1"
+SECRET = os.environ.get("TRC_SECRET", "trc-secret-de-dezvoltare")
+ADMIN_PHONES = {p.strip() for p in os.environ.get("TRC_ADMIN_PHONES", "").split(",") if p.strip()}
+
+OTP_TTL_SECONDS = 300          # codul OTP e valabil 5 minute
+SESSION_TTL_SECONDS = 30 * 24 * 3600  # sesiunea e valabilă 30 de zile
+CATEGORIES = ("econom", "standard", "vip")
+PAYMENTS = ("numerar", "card")
+
+DEFAULT_SETTINGS = {
+    # Prețul de bază pe categorie (include primii `included_km` kilometri).
+    "fare_econom": 8.60,
+    "fare_standard": 9.70,
+    "fare_vip": 9.70,
+    "included_km": 2.0,
+    "extra_per_km": 2.50,       # lei pentru fiecare km peste cei incluși
+    "commission_percent": 18.0,  # comisionul firmei, în procente
+}
+
+
+# ---------------------------------------------------------------- utilitare
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def money(value):
+    """Rotunjire la bani (2 zecimale, jumătate în sus)."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def sha256_hex(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def otp_hash(phone, code):
+    return hmac.new(SECRET.encode("utf-8"), f"{phone}:{code}".encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+def normalize_phone(raw):
+    phone = re.sub(r"[\s\-()]", "", str(raw or ""))
+    if not re.fullmatch(r"\+?\d{9,15}", phone):
+        return None
+    return phone
+
+
+def haversine_km(lat1, lng1, lat2, lng2):
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlmb = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlmb / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ---------------------------------------------------------------- baza de date
+
+def connect():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init_db():
+    conn = connect()
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL CHECK (role IN ('client','sofer','admin')),
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS otp_codes (
+                phone TEXT PRIMARY KEY,
+                code_hash TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                expires_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS drivers (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id),
+                car_model TEXT NOT NULL DEFAULT '',
+                plate TEXT NOT NULL DEFAULT '',
+                online INTEGER NOT NULL DEFAULT 0,
+                lat REAL,
+                lng REAL,
+                location_updated_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS rides (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id INTEGER NOT NULL REFERENCES users(id),
+                driver_id INTEGER REFERENCES users(id),
+                pickup_text TEXT NOT NULL,
+                dropoff_text TEXT NOT NULL,
+                pickup_lat REAL, pickup_lng REAL,
+                dropoff_lat REAL, dropoff_lng REAL,
+                category TEXT NOT NULL,
+                payment TEXT NOT NULL,
+                distance_km REAL NOT NULL DEFAULT 0,
+                price REAL NOT NULL,
+                commission REAL NOT NULL DEFAULT 0,
+                tip REAL NOT NULL DEFAULT 0,
+                rating INTEGER,
+                status TEXT NOT NULL DEFAULT 'requested'
+                    CHECK (status IN ('requested','accepted','arrived',
+                                      'in_progress','completed','cancelled')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value REAL NOT NULL
+            );
+            """
+        )
+        for key, value in DEFAULT_SETTINGS.items():
+            conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
+                         (key, value))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_settings(conn):
+    rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    settings = dict(DEFAULT_SETTINGS)
+    settings.update({r["key"]: r["value"] for r in rows})
+    return settings
+
+
+def compute_price(settings, category, distance_km):
+    base = settings[f"fare_{category}"]
+    extra_km = max(0.0, distance_km - settings["included_km"])
+    return money(base + extra_km * settings["extra_per_km"])
+
+
+# ---------------------------------------------------------------- serializare
+
+def user_dict(row):
+    return {"id": row["id"], "phone": row["phone"], "name": row["name"],
+            "role": row["role"]}
+
+
+def ride_dict(conn, row):
+    ride = {k: row[k] for k in row.keys()}
+    client = conn.execute("SELECT name, phone FROM users WHERE id = ?",
+                          (row["client_id"],)).fetchone()
+    ride["client_name"] = client["name"] if client else ""
+    ride["client_phone"] = client["phone"] if client else ""
+    ride["driver_name"] = ""
+    ride["driver_phone"] = ""
+    ride["driver_car"] = ""
+    ride["driver_plate"] = ""
+    if row["driver_id"]:
+        d = conn.execute(
+            """SELECT u.name, u.phone, dr.car_model, dr.plate
+               FROM users u LEFT JOIN drivers dr ON dr.user_id = u.id
+               WHERE u.id = ?""", (row["driver_id"],)).fetchone()
+        if d:
+            ride["driver_name"] = d["name"]
+            ride["driver_phone"] = d["phone"]
+            ride["driver_car"] = d["car_model"] or ""
+            ride["driver_plate"] = d["plate"] or ""
+    return ride
+
+
+def driver_dict(row):
+    return {
+        "id": row["id"], "phone": row["phone"], "name": row["name"],
+        "car_model": row["car_model"] or "", "plate": row["plate"] or "",
+        "online": bool(row["online"]), "lat": row["lat"], "lng": row["lng"],
+        "location_updated_at": row["location_updated_at"],
+    }
+
+
+DRIVER_SELECT = """
+    SELECT u.id, u.phone, u.name, dr.car_model, dr.plate, dr.online,
+           dr.lat, dr.lng, dr.location_updated_at
+    FROM users u LEFT JOIN drivers dr ON dr.user_id = u.id
+    WHERE u.role = 'sofer'
+"""
+
+
+# ---------------------------------------------------------------- handler HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "TRC/1.0.2"
+
+    # -- infrastructură -----------------------------------------------------
+    def log_message(self, fmt, *args):
+        print(f"{self.address_string()} {fmt % args}", flush=True)
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_json(200, {"ok": True})
+
+    def do_GET(self):
+        self.handle_method("GET")
+
+    def do_POST(self):
+        self.handle_method("POST")
+
+    def do_PUT(self):
+        self.handle_method("PUT")
+
+    def read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ApiError(400, "Corpul cererii nu este JSON valid.")
+        if not isinstance(data, dict):
+            raise ApiError(400, "Corpul cererii trebuie să fie un obiect JSON.")
+        return data
+
+    def current_user(self, conn):
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            raise ApiError(401, "Lipsește tokenul de sesiune.")
+        token_hash = sha256_hex(auth[7:].strip())
+        row = conn.execute(
+            """SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.token_hash = ? AND s.expires_at > ?""",
+            (token_hash, time.time())).fetchone()
+        if not row:
+            raise ApiError(401, "Sesiunea a expirat. Autentificați-vă din nou.")
+        return row
+
+    def require_role(self, user, *roles):
+        if user["role"] not in roles:
+            raise ApiError(403, "Nu aveți dreptul pentru această acțiune.")
+
+    def handle_method(self, method):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
+        conn = connect()
+        try:
+            body = self.read_body() if method in ("POST", "PUT") else {}
+            status, payload = self.route(conn, method, path, query, body)
+            conn.commit()
+            self.send_json(status, payload)
+        except ApiError as err:
+            conn.rollback()
+            self.send_json(err.status, {"error": err.message})
+        except Exception as err:  # nu lăsăm serverul să cadă pe o cerere
+            conn.rollback()
+            print(f"EROARE: {err!r}", flush=True)
+            self.send_json(500, {"error": "Eroare internă de server."})
+        finally:
+            conn.close()
+
+    # -- rutare -------------------------------------------------------------
+    def route(self, conn, method, path, query, body):
+        parts = [p for p in path.split("/") if p]
+
+        if method == "GET" and path in ("/", "/api/health"):
+            return 200, {"ok": True, "service": "TRC", "version": "1.0.2",
+                         "dev_mode": DEV_MODE, "time": now_iso()}
+
+        if method == "POST" and path == "/api/auth/request-code":
+            return self.auth_request_code(conn, body)
+        if method == "POST" and path == "/api/auth/verify":
+            return self.auth_verify(conn, body)
+
+        # De aici încolo, totul cere autentificare.
+        user = self.current_user(conn)
+
+        if method == "GET" and path == "/api/me":
+            return 200, {"user": user_dict(user)}
+        if method == "GET" and path == "/api/state":
+            return self.state(conn, user)
+
+        if method == "PUT" and path == "/api/driver/profile":
+            return self.driver_profile(conn, user, body)
+        if method == "POST" and path == "/api/driver/online":
+            return self.driver_online(conn, user, body)
+        if method == "POST" and path == "/api/driver/location":
+            return self.driver_location(conn, user, body)
+        if method == "GET" and path == "/api/driver/earnings":
+            return self.driver_earnings(conn, user)
+        if method == "GET" and path == "/api/driver/requests":
+            return self.driver_requests(conn, user)
+
+        if method == "POST" and path == "/api/rides":
+            return self.ride_create(conn, user, body)
+        if method == "GET" and path == "/api/rides":
+            return self.rides_mine(conn, user)
+        if len(parts) == 3 and parts[:2] == ["api", "rides"] and parts[2].isdigit():
+            if method == "GET":
+                return self.ride_get(conn, user, int(parts[2]))
+        if len(parts) == 4 and parts[:2] == ["api", "rides"] and parts[2].isdigit():
+            ride_id, action = int(parts[2]), parts[3]
+            if method == "POST" and action in ("accept", "arrived", "start",
+                                               "complete", "cancel", "rate"):
+                return self.ride_action(conn, user, ride_id, action, body)
+
+        if method == "GET" and path == "/api/admin/stats":
+            return self.admin_stats(conn, user)
+        if method == "GET" and path == "/api/admin/rides":
+            return self.admin_rides(conn, user, query)
+        if method == "GET" and path == "/api/admin/drivers":
+            return self.admin_drivers(conn, user)
+        if method == "GET" and path == "/api/admin/settings":
+            self.require_role(user, "admin")
+            return 200, {"settings": get_settings(conn)}
+        if method == "PUT" and path == "/api/admin/settings":
+            return self.admin_settings_update(conn, user, body)
+
+        raise ApiError(404, "Ruta nu există.")
+
+    # -- autentificare ------------------------------------------------------
+    def auth_request_code(self, conn, body):
+        phone = normalize_phone(body.get("phone"))
+        if not phone:
+            raise ApiError(400, "Număr de telefon invalid.")
+        role = str(body.get("role") or "client").strip().lower()
+        if role not in ("client", "sofer", "admin"):
+            raise ApiError(400, "Rol invalid (client, sofer sau admin).")
+        name = str(body.get("name") or "").strip()[:80]
+
+        existing = conn.execute("SELECT * FROM users WHERE phone = ?",
+                                (phone,)).fetchone()
+        if existing:
+            if existing["role"] != role:
+                raise ApiError(409, "Numărul este deja înregistrat cu alt rol.")
+            if name and not existing["name"]:
+                conn.execute("UPDATE users SET name = ? WHERE id = ?",
+                             (name, existing["id"]))
+        else:
+            if role == "admin" and not DEV_MODE and phone not in ADMIN_PHONES:
+                raise ApiError(403, "Conturile de admin se creează doar "
+                                    "pentru numerele autorizate.")
+            cur = conn.execute(
+                "INSERT INTO users(phone, name, role, created_at) VALUES (?, ?, ?, ?)",
+                (phone, name, role, now_iso()))
+            if role == "sofer":
+                conn.execute("INSERT INTO drivers(user_id) VALUES (?)",
+                             (cur.lastrowid,))
+
+        code = f"{secrets.randbelow(1000000):06d}"
+        conn.execute(
+            """INSERT INTO otp_codes(phone, code_hash, expires_at, attempts)
+               VALUES (?, ?, ?, 0)
+               ON CONFLICT(phone) DO UPDATE SET code_hash = excluded.code_hash,
+                   expires_at = excluded.expires_at, attempts = 0""",
+            (phone, otp_hash(phone, code), time.time() + OTP_TTL_SECONDS))
+
+        # TODO etapa următoare: trimiterea codului prin SMS (furnizor SMS).
+        payload = {"ok": True,
+                   "message": "Codul de autentificare a fost trimis."}
+        if DEV_MODE:
+            payload["dev_code"] = code
+            payload["message"] = ("DEV: codul este întors în răspuns "
+                                  "(nu se trimite SMS încă).")
+        return 200, payload
+
+    def auth_verify(self, conn, body):
+        phone = normalize_phone(body.get("phone"))
+        code = str(body.get("code") or "").strip()
+        if not phone or not code:
+            raise ApiError(400, "Lipsește telefonul sau codul.")
+        row = conn.execute("SELECT * FROM otp_codes WHERE phone = ?",
+                           (phone,)).fetchone()
+        if not row or row["expires_at"] < time.time():
+            raise ApiError(401, "Codul a expirat. Cereți un cod nou.")
+        if row["attempts"] >= 5:
+            raise ApiError(429, "Prea multe încercări. Cereți un cod nou.")
+        if not hmac.compare_digest(row["code_hash"], otp_hash(phone, code)):
+            conn.execute("UPDATE otp_codes SET attempts = attempts + 1 "
+                         "WHERE phone = ?", (phone,))
+            conn.commit()
+            raise ApiError(401, "Cod greșit.")
+        conn.execute("DELETE FROM otp_codes WHERE phone = ?", (phone,))
+        user = conn.execute("SELECT * FROM users WHERE phone = ?",
+                            (phone,)).fetchone()
+        if not user:
+            raise ApiError(404, "Utilizatorul nu există.")
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            (sha256_hex(token), user["id"], time.time() + SESSION_TTL_SECONDS))
+        return 200, {"token": token, "user": user_dict(user)}
+
+    # -- stare (polling) ----------------------------------------------------
+    def state(self, conn, user):
+        payload = {"user": user_dict(user), "time": now_iso(),
+                   "active_ride": None, "pending_requests": []}
+        if user["role"] == "client":
+            row = conn.execute(
+                """SELECT * FROM rides WHERE client_id = ?
+                   AND status IN ('requested','accepted','arrived','in_progress')
+                   ORDER BY id DESC LIMIT 1""", (user["id"],)).fetchone()
+            if row:
+                payload["active_ride"] = ride_dict(conn, row)
+        elif user["role"] == "sofer":
+            row = conn.execute(
+                """SELECT * FROM rides WHERE driver_id = ?
+                   AND status IN ('accepted','arrived','in_progress')
+                   ORDER BY id DESC LIMIT 1""", (user["id"],)).fetchone()
+            if row:
+                payload["active_ride"] = ride_dict(conn, row)
+            else:
+                drv = conn.execute("SELECT online FROM drivers WHERE user_id = ?",
+                                   (user["id"],)).fetchone()
+                if drv and drv["online"]:
+                    rows = conn.execute(
+                        """SELECT * FROM rides WHERE status = 'requested'
+                           ORDER BY id ASC LIMIT 20""").fetchall()
+                    payload["pending_requests"] = [ride_dict(conn, r) for r in rows]
+            payload["driver"] = self._driver_row(conn, user["id"])
+        return 200, payload
+
+    def _driver_row(self, conn, user_id):
+        row = conn.execute(DRIVER_SELECT + " AND u.id = ?", (user_id,)).fetchone()
+        return driver_dict(row) if row else None
+
+    # -- șofer --------------------------------------------------------------
+    def _ensure_driver(self, conn, user):
+        self.require_role(user, "sofer")
+        conn.execute("INSERT OR IGNORE INTO drivers(user_id) VALUES (?)",
+                     (user["id"],))
+
+    def driver_profile(self, conn, user, body):
+        self._ensure_driver(conn, user)
+        name = str(body.get("name") or "").strip()[:80]
+        car = str(body.get("car_model") or "").strip()[:80]
+        plate = str(body.get("plate") or "").strip().upper()[:15]
+        if name:
+            conn.execute("UPDATE users SET name = ? WHERE id = ?",
+                         (name, user["id"]))
+        conn.execute("UPDATE drivers SET car_model = ?, plate = ? WHERE user_id = ?",
+                     (car, plate, user["id"]))
+        return 200, {"driver": self._driver_row(conn, user["id"])}
+
+    def driver_online(self, conn, user, body):
+        self._ensure_driver(conn, user)
+        online = 1 if body.get("online") else 0
+        conn.execute("UPDATE drivers SET online = ? WHERE user_id = ?",
+                     (online, user["id"]))
+        return 200, {"driver": self._driver_row(conn, user["id"])}
+
+    def driver_location(self, conn, user, body):
+        self._ensure_driver(conn, user)
+        try:
+            lat, lng = float(body["lat"]), float(body["lng"])
+        except (KeyError, TypeError, ValueError):
+            raise ApiError(400, "Lipsesc coordonatele GPS (lat, lng).")
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            raise ApiError(400, "Coordonate GPS invalide.")
+        conn.execute(
+            """UPDATE drivers SET lat = ?, lng = ?, location_updated_at = ?
+               WHERE user_id = ?""", (lat, lng, now_iso(), user["id"]))
+        return 200, {"ok": True}
+
+    def driver_requests(self, conn, user):
+        self._ensure_driver(conn, user)
+        rows = conn.execute(
+            "SELECT * FROM rides WHERE status = 'requested' ORDER BY id ASC LIMIT 20"
+        ).fetchall()
+        return 200, {"requests": [ride_dict(conn, r) for r in rows]}
+
+    def driver_earnings(self, conn, user):
+        self._ensure_driver(conn, user)
+        today = datetime.now(timezone.utc).date().isoformat()
+        row = conn.execute(
+            """SELECT COUNT(*) AS rides,
+                      COALESCE(SUM(price), 0) AS gross,
+                      COALESCE(SUM(commission), 0) AS commission,
+                      COALESCE(SUM(tip), 0) AS tips,
+                      COALESCE(SUM(CASE WHEN substr(completed_at, 1, 10) = ?
+                                        THEN price - commission + tip ELSE 0 END), 0)
+                          AS today_net
+               FROM rides WHERE driver_id = ? AND status = 'completed'""",
+            (today, user["id"])).fetchone()
+        net = money(row["gross"] - row["commission"] + row["tips"])
+        return 200, {"earnings": {
+            "rides": row["rides"], "gross": money(row["gross"]),
+            "commission": money(row["commission"]), "tips": money(row["tips"]),
+            "net": net, "today_net": money(row["today_net"]),
+        }}
+
+    # -- curse --------------------------------------------------------------
+    def ride_create(self, conn, user, body):
+        self.require_role(user, "client")
+        pickup = str(body.get("pickup_text") or "").strip()[:200]
+        dropoff = str(body.get("dropoff_text") or "").strip()[:200]
+        if not pickup or not dropoff:
+            raise ApiError(400, "Lipsește locul de plecare sau destinația.")
+        category = str(body.get("category") or "standard").strip().lower()
+        if category not in CATEGORIES:
+            raise ApiError(400, "Categorie invalidă (econom, standard sau vip).")
+        payment = str(body.get("payment") or "numerar").strip().lower()
+        if payment not in PAYMENTS:
+            raise ApiError(400, "Plată invalidă (numerar sau card).")
+
+        def coord(name):
+            value = body.get(name)
+            if value is None:
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                raise ApiError(400, f"Coordonata {name} este invalidă.")
+
+        p_lat, p_lng = coord("pickup_lat"), coord("pickup_lng")
+        d_lat, d_lng = coord("dropoff_lat"), coord("dropoff_lng")
+
+        distance = body.get("distance_km")
+        if distance is not None:
+            try:
+                distance = float(distance)
+            except (TypeError, ValueError):
+                raise ApiError(400, "Distanța este invalidă.")
+            if distance < 0 or distance > 500:
+                raise ApiError(400, "Distanța este invalidă.")
+        elif None not in (p_lat, p_lng, d_lat, d_lng):
+            distance = round(haversine_km(p_lat, p_lng, d_lat, d_lng), 2)
+        else:
+            distance = 0.0
+
+        active = conn.execute(
+            """SELECT id FROM rides WHERE client_id = ?
+               AND status IN ('requested','accepted','arrived','in_progress')""",
+            (user["id"],)).fetchone()
+        if active:
+            raise ApiError(409, "Aveți deja o cursă activă.")
+
+        settings = get_settings(conn)
+        price = compute_price(settings, category, distance)
+        cur = conn.execute(
+            """INSERT INTO rides(client_id, pickup_text, dropoff_text,
+                   pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
+                   category, payment, distance_km, price, status,
+                   created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?)""",
+            (user["id"], pickup, dropoff, p_lat, p_lng, d_lat, d_lng,
+             category, payment, distance, price, now_iso(), now_iso()))
+        row = conn.execute("SELECT * FROM rides WHERE id = ?",
+                           (cur.lastrowid,)).fetchone()
+        return 201, {"ride": ride_dict(conn, row)}
+
+    def rides_mine(self, conn, user):
+        if user["role"] == "client":
+            rows = conn.execute(
+                "SELECT * FROM rides WHERE client_id = ? ORDER BY id DESC LIMIT 50",
+                (user["id"],)).fetchall()
+        elif user["role"] == "sofer":
+            rows = conn.execute(
+                "SELECT * FROM rides WHERE driver_id = ? ORDER BY id DESC LIMIT 50",
+                (user["id"],)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM rides ORDER BY id DESC LIMIT 50").fetchall()
+        return 200, {"rides": [ride_dict(conn, r) for r in rows]}
+
+    def _ride_or_404(self, conn, ride_id):
+        row = conn.execute("SELECT * FROM rides WHERE id = ?", (ride_id,)).fetchone()
+        if not row:
+            raise ApiError(404, "Cursa nu există.")
+        return row
+
+    def ride_get(self, conn, user, ride_id):
+        row = self._ride_or_404(conn, ride_id)
+        if user["role"] != "admin" and user["id"] not in (row["client_id"],
+                                                          row["driver_id"]):
+            # Șoferii online pot vedea cererile neacceptate.
+            if not (user["role"] == "sofer" and row["status"] == "requested"):
+                raise ApiError(403, "Nu aveți acces la această cursă.")
+        return 200, {"ride": ride_dict(conn, row)}
+
+    def ride_action(self, conn, user, ride_id, action, body):
+        row = self._ride_or_404(conn, ride_id)
+        status = row["status"]
+
+        if action == "accept":
+            self._ensure_driver(conn, user)
+            drv = conn.execute("SELECT online FROM drivers WHERE user_id = ?",
+                               (user["id"],)).fetchone()
+            if not drv or not drv["online"]:
+                raise ApiError(409, "Trebuie să fiți online ca să acceptați curse.")
+            busy = conn.execute(
+                """SELECT id FROM rides WHERE driver_id = ?
+                   AND status IN ('accepted','arrived','in_progress')""",
+                (user["id"],)).fetchone()
+            if busy:
+                raise ApiError(409, "Aveți deja o cursă activă.")
+            # Acceptare atomică: doar primul șofer câștigă cursa.
+            cur = conn.execute(
+                """UPDATE rides SET driver_id = ?, status = 'accepted',
+                       updated_at = ?
+                   WHERE id = ? AND status = 'requested'""",
+                (user["id"], now_iso(), ride_id))
+            if cur.rowcount == 0:
+                raise ApiError(409, "Cursa a fost deja acceptată de alt șofer.")
+
+        elif action in ("arrived", "start", "complete"):
+            self.require_role(user, "sofer")
+            if row["driver_id"] != user["id"]:
+                raise ApiError(403, "Cursa aparține altui șofer.")
+            transitions = {"arrived": ("accepted", "arrived"),
+                           "start": ("arrived", "in_progress"),
+                           "complete": ("in_progress", "completed")}
+            expected, new_status = transitions[action]
+            if status != expected:
+                raise ApiError(409, f"Cursa nu poate trece din „{status}” "
+                                    f"în „{new_status}”.")
+            if action == "complete":
+                settings = get_settings(conn)
+                commission = money(row["price"] *
+                                   settings["commission_percent"] / 100.0)
+                conn.execute(
+                    """UPDATE rides SET status = 'completed', commission = ?,
+                           completed_at = ?, updated_at = ? WHERE id = ?""",
+                    (commission, now_iso(), now_iso(), ride_id))
+            else:
+                conn.execute(
+                    "UPDATE rides SET status = ?, updated_at = ? WHERE id = ?",
+                    (new_status, now_iso(), ride_id))
+
+        elif action == "cancel":
+            if user["role"] == "client" and row["client_id"] == user["id"]:
+                if status not in ("requested", "accepted", "arrived"):
+                    raise ApiError(409, "Cursa nu mai poate fi anulată.")
+                conn.execute(
+                    """UPDATE rides SET status = 'cancelled', updated_at = ?
+                       WHERE id = ?""", (now_iso(), ride_id))
+            elif user["role"] == "sofer" and row["driver_id"] == user["id"]:
+                if status not in ("accepted", "arrived"):
+                    raise ApiError(409, "Cursa nu mai poate fi anulată.")
+                # Șoferul renunță: cursa revine la cereri, pentru alt șofer.
+                conn.execute(
+                    """UPDATE rides SET driver_id = NULL, status = 'requested',
+                           updated_at = ? WHERE id = ?""", (now_iso(), ride_id))
+            else:
+                raise ApiError(403, "Nu puteți anula această cursă.")
+
+        elif action == "rate":
+            self.require_role(user, "client")
+            if row["client_id"] != user["id"]:
+                raise ApiError(403, "Cursa aparține altui client.")
+            if status != "completed":
+                raise ApiError(409, "Nota se dă după terminarea cursei.")
+            if row["rating"] is not None:
+                raise ApiError(409, "Ați dat deja nota pentru această cursă.")
+            try:
+                stars = int(body.get("stars"))
+                tip = money(float(body.get("tip") or 0))
+            except (TypeError, ValueError):
+                raise ApiError(400, "Nota sau bacșișul sunt invalide.")
+            if not 1 <= stars <= 5:
+                raise ApiError(400, "Nota trebuie să fie între 1 și 5 stele.")
+            if tip < 0 or tip > 500:
+                raise ApiError(400, "Bacșișul este invalid.")
+            conn.execute(
+                "UPDATE rides SET rating = ?, tip = ?, updated_at = ? WHERE id = ?",
+                (stars, tip, now_iso(), ride_id))
+
+        row = self._ride_or_404(conn, ride_id)
+        return 200, {"ride": ride_dict(conn, row)}
+
+    # -- admin --------------------------------------------------------------
+    def admin_stats(self, conn, user):
+        self.require_role(user, "admin")
+        today = datetime.now(timezone.utc).date().isoformat()
+        rides_today = conn.execute(
+            "SELECT COUNT(*) AS c FROM rides WHERE substr(created_at, 1, 10) = ?",
+            (today,)).fetchone()["c"]
+        completed_today = conn.execute(
+            """SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS gross,
+                      COALESCE(SUM(commission), 0) AS commission,
+                      COALESCE(SUM(tip), 0) AS tips
+               FROM rides WHERE status = 'completed'
+               AND substr(completed_at, 1, 10) = ?""", (today,)).fetchone()
+        drivers_online = conn.execute(
+            "SELECT COUNT(*) AS c FROM drivers WHERE online = 1").fetchone()["c"]
+        drivers_total = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE role = 'sofer'").fetchone()["c"]
+        clients_total = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE role = 'client'").fetchone()["c"]
+        pending = conn.execute(
+            "SELECT COUNT(*) AS c FROM rides WHERE status = 'requested'"
+        ).fetchone()["c"]
+        return 200, {"stats": {
+            "rides_today": rides_today,
+            "completed_today": completed_today["c"],
+            "gross_today": money(completed_today["gross"]),
+            "commission_today": money(completed_today["commission"]),
+            "tips_today": money(completed_today["tips"]),
+            "drivers_online": drivers_online,
+            "drivers_total": drivers_total,
+            "clients_total": clients_total,
+            "pending_requests": pending,
+        }}
+
+    def admin_rides(self, conn, user, query):
+        self.require_role(user, "admin")
+        status = (query.get("status") or [""])[0]
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM rides WHERE status = ? ORDER BY id DESC LIMIT 100",
+                (status,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM rides ORDER BY id DESC LIMIT 100").fetchall()
+        return 200, {"rides": [ride_dict(conn, r) for r in rows]}
+
+    def admin_drivers(self, conn, user):
+        self.require_role(user, "admin")
+        rows = conn.execute(DRIVER_SELECT + " ORDER BY u.id").fetchall()
+        return 200, {"drivers": [driver_dict(r) for r in rows]}
+
+    def admin_settings_update(self, conn, user, body):
+        self.require_role(user, "admin")
+        allowed = set(DEFAULT_SETTINGS.keys())
+        for key, value in body.items():
+            if key not in allowed:
+                raise ApiError(400, f"Setarea „{key}” nu există.")
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                raise ApiError(400, f"Valoarea pentru „{key}” este invalidă.")
+            if value < 0 or (key == "commission_percent" and value > 100):
+                raise ApiError(400, f"Valoarea pentru „{key}” este invalidă.")
+            conn.execute(
+                """INSERT INTO settings(key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (key, value))
+        return 200, {"settings": get_settings(conn)}
+
+
+def main():
+    init_db()
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", "8080"))
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"Server TRC pornit pe http://{host}:{port} "
+          f"(dev_mode={DEV_MODE}, db={DB_PATH})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("Server oprit.")
+
+
+if __name__ == "__main__":
+    main()

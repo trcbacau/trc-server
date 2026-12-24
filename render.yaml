@@ -1,0 +1,25 @@
+# Blueprint Render pentru serverul TRC (test, plan gratuit).
+# Serverul e doar Python 3 standard library + SQLite: fără dependențe,
+# deci build-ul e gol. Pe planul free discul e efemer: baza de date
+# SQLite se resetează la fiecare redeploy/restart — acceptabil la test.
+services:
+  - type: web
+    name: trc-server
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: "true"
+    startCommand: python3 server.py
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      # Mod test: codul OTP e întors în răspuns și afișat în aplicații
+      # ca „Cod de test (DEV)”. Se scoate când vine SMS-ul real.
+      - key: TRC_DEV
+        value: "1"
+      - key: TRC_SECRET
+        generateValue: true
+      # Baza de date în /tmp (disc efemer pe planul gratuit).
+      - key: TRC_DB
+        value: /tmp/trc.db
