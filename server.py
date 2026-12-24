@@ -70,8 +70,9 @@ def sha256_hex(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def otp_hash(phone, code):
-    return hmac.new(SECRET.encode("utf-8"), f"{phone}:{code}".encode("utf-8"),
+def otp_hash(phone, role, code):
+    return hmac.new(SECRET.encode("utf-8"),
+                    f"{phone}:{role}:{code}".encode("utf-8"),
                     hashlib.sha256).hexdigest()
 
 
@@ -109,23 +110,77 @@ def connect():
     return conn
 
 
+def _migrate_phone_role(conn):
+    """Migrare: același telefon poate avea cont pe fiecare rol.
+
+    Schema veche avea users.phone UNIQUE și otp_codes cu PK doar pe phone.
+    Reconstruim tabelele păstrând datele, dacă detectăm schema veche.
+    """
+    def table_sql(name):
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)).fetchone()
+        return row[0] if row else ""
+
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        if "phone TEXT UNIQUE" in table_sql("users"):
+            conn.executescript(
+                """
+                CREATE TABLE users_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    phone TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL CHECK (role IN ('client','sofer','admin')),
+                    created_at TEXT NOT NULL,
+                    UNIQUE (phone, role)
+                );
+                INSERT INTO users_new(id, phone, name, role, created_at)
+                    SELECT id, phone, name, role, created_at FROM users;
+                DROP TABLE users;
+                ALTER TABLE users_new RENAME TO users;
+                """)
+        otp_sql = table_sql("otp_codes")
+        if otp_sql and "role" not in otp_sql:
+            conn.executescript(
+                """
+                CREATE TABLE otp_codes_new (
+                    phone TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'client',
+                    code_hash TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (phone, role)
+                );
+                DROP TABLE otp_codes;
+                ALTER TABLE otp_codes_new RENAME TO otp_codes;
+                """)
+        conn.commit()
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
 def init_db():
     conn = connect()
     try:
+        _migrate_phone_role(conn)
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                phone TEXT UNIQUE NOT NULL,
+                phone TEXT NOT NULL,
                 name TEXT NOT NULL DEFAULT '',
                 role TEXT NOT NULL CHECK (role IN ('client','sofer','admin')),
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                UNIQUE (phone, role)
             );
             CREATE TABLE IF NOT EXISTS otp_codes (
-                phone TEXT PRIMARY KEY,
+                phone TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'client',
                 code_hash TEXT NOT NULL,
                 expires_at REAL NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0
+                attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (phone, role)
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -388,11 +443,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "Rol invalid (client, sofer sau admin).")
         name = str(body.get("name") or "").strip()[:80]
 
-        existing = conn.execute("SELECT * FROM users WHERE phone = ?",
-                                (phone,)).fetchone()
+        # Contul e identificat prin (telefon, rol): același număr poate
+        # avea cont de client, de șofer și de admin.
+        existing = conn.execute(
+            "SELECT * FROM users WHERE phone = ? AND role = ?",
+            (phone, role)).fetchone()
         if existing:
-            if existing["role"] != role:
-                raise ApiError(409, "Numărul este deja înregistrat cu alt rol.")
             if name and not existing["name"]:
                 conn.execute("UPDATE users SET name = ? WHERE id = ?",
                              (name, existing["id"]))
@@ -409,11 +465,13 @@ class Handler(BaseHTTPRequestHandler):
 
         code = f"{secrets.randbelow(1000000):06d}"
         conn.execute(
-            """INSERT INTO otp_codes(phone, code_hash, expires_at, attempts)
-               VALUES (?, ?, ?, 0)
-               ON CONFLICT(phone) DO UPDATE SET code_hash = excluded.code_hash,
+            """INSERT INTO otp_codes(phone, role, code_hash, expires_at, attempts)
+               VALUES (?, ?, ?, ?, 0)
+               ON CONFLICT(phone, role) DO UPDATE SET
+                   code_hash = excluded.code_hash,
                    expires_at = excluded.expires_at, attempts = 0""",
-            (phone, otp_hash(phone, code), time.time() + OTP_TTL_SECONDS))
+            (phone, role, otp_hash(phone, role, code),
+             time.time() + OTP_TTL_SECONDS))
 
         # TODO etapa următoare: trimiterea codului prin SMS (furnizor SMS).
         payload = {"ok": True,
@@ -429,20 +487,46 @@ class Handler(BaseHTTPRequestHandler):
         code = str(body.get("code") or "").strip()
         if not phone or not code:
             raise ApiError(400, "Lipsește telefonul sau codul.")
-        row = conn.execute("SELECT * FROM otp_codes WHERE phone = ?",
-                           (phone,)).fetchone()
-        if not row or row["expires_at"] < time.time():
+        # Rolul poate lipsi (aplicațiile vechi nu-l trimit la verify):
+        # atunci îl deducem din rândul OTP al cărui cod se potrivește.
+        role = str(body.get("role") or "").strip().lower()
+        if role and role not in ("client", "sofer", "admin"):
+            raise ApiError(400, "Rol invalid (client, sofer sau admin).")
+        if role:
+            rows = conn.execute(
+                "SELECT * FROM otp_codes WHERE phone = ? AND role = ?",
+                (phone, role)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM otp_codes WHERE phone = ?",
+                                (phone,)).fetchall()
+        rows = [r for r in rows if r["expires_at"] >= time.time()]
+        if not rows:
             raise ApiError(401, "Codul a expirat. Cereți un cod nou.")
+        row = None
+        for candidate in rows:
+            if hmac.compare_digest(
+                    candidate["code_hash"],
+                    otp_hash(phone, candidate["role"], code)):
+                row = candidate
+                break
+        if row is None:
+            for candidate in rows:
+                conn.execute(
+                    "UPDATE otp_codes SET attempts = attempts + 1 "
+                    "WHERE phone = ? AND role = ?",
+                    (phone, candidate["role"]))
+            conn.commit()
+            if all(r["attempts"] >= 5 for r in rows):
+                raise ApiError(429, "Prea multe încercări. Cereți un cod nou.")
+            raise ApiError(401, "Cod greșit.")
         if row["attempts"] >= 5:
             raise ApiError(429, "Prea multe încercări. Cereți un cod nou.")
-        if not hmac.compare_digest(row["code_hash"], otp_hash(phone, code)):
-            conn.execute("UPDATE otp_codes SET attempts = attempts + 1 "
-                         "WHERE phone = ?", (phone,))
-            conn.commit()
-            raise ApiError(401, "Cod greșit.")
-        conn.execute("DELETE FROM otp_codes WHERE phone = ?", (phone,))
-        user = conn.execute("SELECT * FROM users WHERE phone = ?",
-                            (phone,)).fetchone()
+        role = row["role"]
+        conn.execute("DELETE FROM otp_codes WHERE phone = ? AND role = ?",
+                     (phone, role))
+        user = conn.execute(
+            "SELECT * FROM users WHERE phone = ? AND role = ?",
+            (phone, role)).fetchone()
         if not user:
             raise ApiError(404, "Utilizatorul nu există.")
         token = secrets.token_urlsafe(32)
