@@ -291,6 +291,7 @@ def init_db():
                 sender_id INTEGER NOT NULL REFERENCES users(id),
                 sender_role TEXT NOT NULL CHECK (sender_role IN ('client','sofer')),
                 text TEXT NOT NULL,
+                client_msg_id TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_ride_id
@@ -301,6 +302,13 @@ def init_db():
             );
             """
         )
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)")]
+        if cols and "client_msg_id" not in cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN client_msg_id TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_msg "
+            "ON messages(ride_id, sender_id, client_msg_id) "
+            "WHERE client_msg_id IS NOT NULL")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
                          (key, value))
@@ -1076,10 +1084,18 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "Mesajul este gol.")
         if len(text) > 500:
             raise ApiError(400, "Mesajul este prea lung (maxim 500 de caractere).")
+        cmid = str(body.get("client_msg_id") or "").strip()[:80] or None
+        if cmid:
+            existing = conn.execute(
+                """SELECT * FROM messages WHERE ride_id = ? AND sender_id = ?
+                   AND client_msg_id = ?""", (ride_id, user["id"], cmid)).fetchone()
+            if existing:
+                return 200, {"message": self._message_dict(existing)}
         cur = conn.execute(
-            """INSERT INTO messages(ride_id, sender_id, sender_role, text, created_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (ride_id, user["id"], user["role"], text, now_iso()))
+            """INSERT INTO messages(ride_id, sender_id, sender_role, text,
+                   client_msg_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (ride_id, user["id"], user["role"], text, cmid, now_iso()))
         msg = conn.execute("SELECT * FROM messages WHERE id = ?",
                            (cur.lastrowid,)).fetchone()
         return 201, {"message": self._message_dict(msg)}
