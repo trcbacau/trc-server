@@ -17,6 +17,28 @@ Variabile de mediu:
     TRC_SECRET       secret pentru hash-ul codurilor OTP (schimbați în producție)
     TRC_ADMIN_PHONES numere de telefon de admin, separate prin virgulă
                      (în producție, doar ele pot deveni admin)
+    TRC_OSRM         "0"/"off"/"no"/"false" = dezactivează apelul OSRM
+                     (implicit activ; testele îl dezactivează sau îl
+                     înlocuiesc cu un mock prin TRC_OSRM_URL)
+    TRC_OSRM_URL     baza serviciului OSRM (implicit
+                     https://router.project-osrm.org)
+    TRC_OSRM_TIMEOUT timeout OSRM în secunde (implicit 5)
+
+Prețul cursei (calculat pe server, din distanța pe drumuri):
+    preț = fare_<categorie> + max(0, distance_km - included_km) * extra_per_km
+rotunjit la bani (2 zecimale, jumătate în sus). Distanța acceptată:
+  - coordonatele trebuie să fie perechi complete în România
+    (lat 43.5–48.3, lng 20.2–29.7); perechile incomplete sau din afara
+    României sunt ignorate (salvate ca null), cursa se creează pe adresele
+    text, la preț de bază;
+  - distance_km trimisă de client e acceptată doar dacă e plauzibilă față
+    de linia dreaptă dintre coordonate: între max(0, 0.8×linie − 0.5 km)
+    și min(250 km, 3×linie + 2 km); fără coordonate valide, distanța
+    trimisă e ignorată (nu poate fi verificată);
+  - dacă distanța lipsește sau e neplauzibilă, serverul cere ruta OSRM
+    (profil driving); dacă OSRM eșuează: distanță falsă prea mică =>
+    estimare linie dreaptă × 1.3 (plafon 250 km), altfel preț de bază
+    și distance_km/duration_min null în răspuns.
 """
 
 import hashlib
@@ -28,6 +50,8 @@ import re
 import secrets
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +67,24 @@ OTP_TTL_SECONDS = 300          # codul OTP e valabil 5 minute
 SESSION_TTL_SECONDS = 30 * 24 * 3600  # sesiunea e valabilă 30 de zile
 CATEGORIES = ("econom", "standard", "vip")
 PAYMENTS = ("numerar", "card")
+
+# Validarea coordonatelor / distanței (zona de lucru: județul Bacău).
+RO_LAT_MIN, RO_LAT_MAX = 43.5, 48.3    # limite plauzibile pentru România
+RO_LNG_MIN, RO_LNG_MAX = 20.2, 29.7
+MAX_DISTANCE_KM = 250.0        # plafon rezonabil pentru o cursă în județ
+ROAD_FACTOR = 1.3              # estimare drum ≈ linie dreaptă × factor
+MAX_DURATION_MIN = 600.0       # durată plauzibilă maximă (10 ore)
+
+# OSRM public (profil driving). Dezactivabil / înlocuibil din mediu,
+# ca testele să nu depindă de rețea (TRC_OSRM=0 sau TRC_OSRM_URL=mock).
+OSRM_ENABLED = os.environ.get("TRC_OSRM", "1").strip().lower() \
+    not in ("0", "off", "no", "false")
+OSRM_BASE_URL = os.environ.get(
+    "TRC_OSRM_URL", "https://router.project-osrm.org").rstrip("/")
+try:
+    OSRM_TIMEOUT = float(os.environ.get("TRC_OSRM_TIMEOUT", "5"))
+except ValueError:
+    OSRM_TIMEOUT = 5.0
 
 DEFAULT_SETTINGS = {
     # Prețul de bază pe categorie (include primii `included_km` kilometri).
@@ -160,10 +202,34 @@ def _migrate_phone_role(conn):
         conn.execute("PRAGMA foreign_keys=ON")
 
 
+def _migrate_rides_columns(conn):
+    """Migrare: coloane noi pe rides (coordonate, distanță, durată).
+
+    Adaugă cu ALTER TABLE coloanele care lipsesc într-o bază veche,
+    păstrând datele existente. distance_km rămâne NOT NULL DEFAULT 0
+    (0 = necunoscută; în API se expune ca null), ca migrarea să nu
+    ceară reconstruirea tabelei pe baza live.
+    """
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(rides)")}
+    if not columns:
+        return  # tabela nu există încă; o creează init_db cu schema nouă
+    additions = {
+        "pickup_lat": "REAL", "pickup_lng": "REAL",
+        "dropoff_lat": "REAL", "dropoff_lng": "REAL",
+        "distance_km": "REAL NOT NULL DEFAULT 0",
+        "duration_min": "REAL",
+    }
+    for name, decl in additions.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE rides ADD COLUMN {name} {decl}")
+    conn.commit()
+
+
 def init_db():
     conn = connect()
     try:
         _migrate_phone_role(conn)
+        _migrate_rides_columns(conn)
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -207,6 +273,7 @@ def init_db():
                 category TEXT NOT NULL,
                 payment TEXT NOT NULL,
                 distance_km REAL NOT NULL DEFAULT 0,
+                duration_min REAL,
                 price REAL NOT NULL,
                 commission REAL NOT NULL DEFAULT 0,
                 tip REAL NOT NULL DEFAULT 0,
@@ -245,6 +312,91 @@ def compute_price(settings, category, distance_km):
     return money(base + extra_km * settings["extra_per_km"])
 
 
+# ------------------------------------------------- distanță reală pe drumuri
+
+def osrm_route(pickup_lat, pickup_lng, dropoff_lat, dropoff_lng):
+    """Ruta OSRM (driving) între coordonate -> (distance_km, duration_min).
+
+    Întoarce None dacă OSRM e dezactivat (TRC_OSRM=0) sau apelul eșuează
+    din orice motiv (rețea, timeout, răspuns neașteptat). Funcție separată
+    ca să poată fi mock-uită în teste (monkeypatch sau TRC_OSRM_URL).
+    """
+    if not OSRM_ENABLED:
+        return None
+    # OSRM așteaptă coordonatele în ordinea lng,lat.
+    url = (f"{OSRM_BASE_URL}/route/v1/driving/"
+           f"{pickup_lng:.6f},{pickup_lat:.6f};"
+           f"{dropoff_lng:.6f},{dropoff_lat:.6f}?overview=false")
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "TRC-server/1.0.2"})
+    try:
+        with urllib.request.urlopen(request, timeout=OSRM_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        route = data["routes"][0]
+        return float(route["distance"]) / 1000.0, float(route["duration"]) / 60.0
+    except Exception as err:  # rețea/timeout/JSON: cădem pe fallback, nu pe 500
+        print(f"OSRM indisponibil: {err!r}", flush=True)
+        return None
+
+
+def _valid_duration(distance_km, duration_min):
+    """Durata e păstrată doar dacă e plauzibilă pentru distanță."""
+    if duration_min is None or not 0 < duration_min <= MAX_DURATION_MIN:
+        return None
+    if distance_km >= 0.5:
+        speed_kmh = distance_km / (duration_min / 60.0)
+        if not 2.0 <= speed_kmh <= 130.0:
+            return None
+    return round(duration_min, 1)
+
+
+def _valid_ro_pair(lat, lng):
+    return (lat is not None and lng is not None
+            and RO_LAT_MIN <= lat <= RO_LAT_MAX
+            and RO_LNG_MIN <= lng <= RO_LNG_MAX)
+
+
+def resolve_distance_duration(p_lat, p_lng, d_lat, d_lng,
+                              client_distance, client_duration):
+    """Distanța (km) și durata (min) acceptate de server pentru o cursă.
+
+    Întoarce (distance_km, duration_min), fiecare poate fi None (necunoscut
+    -> preț de bază). Regulile sunt documentate în antetul fișierului.
+    Coordonatele ajung aici deja normalizate (perechi complete în România
+    sau None).
+    """
+    if not (_valid_ro_pair(p_lat, p_lng) and _valid_ro_pair(d_lat, d_lng)):
+        # Fără coordonate verificabile, distanța/durata trimise de client
+        # sunt ignorate: clientul nu-și poate face singur prețul.
+        return None, None
+
+    straight = haversine_km(p_lat, p_lng, d_lat, d_lng)
+    lower = max(0.0, 0.8 * straight - 0.5)
+    upper = min(MAX_DISTANCE_KM, 3.0 * straight + 2.0)
+
+    if client_distance is not None and lower <= client_distance <= upper:
+        distance = round(client_distance, 2)
+        return distance, _valid_duration(distance, client_duration)
+
+    # Distanță lipsă sau neplauzibilă: întrebăm OSRM.
+    too_small = client_distance is not None and client_distance < lower
+    route = osrm_route(p_lat, p_lng, d_lat, d_lng)
+    if route is not None:
+        distance, duration = route
+        # Sanity-check lejer pe răspunsul OSRM (snap-ul pe drum poate
+        # scurta puțin sub linia dreaptă, dar nu mult).
+        if distance <= MAX_DISTANCE_KM \
+                and distance >= max(0.0, 0.5 * straight - 0.5):
+            distance = round(distance, 2)
+            return distance, _valid_duration(distance, duration)
+
+    if too_small:
+        # Clientul a trimis o distanță falsă mică și OSRM nu răspunde:
+        # estimăm din linia dreaptă, nu dăm cursa la preț de bază.
+        return round(min(MAX_DISTANCE_KM, straight * ROAD_FACTOR), 2), None
+    return None, None
+
+
 # ---------------------------------------------------------------- serializare
 
 def user_dict(row):
@@ -254,6 +406,13 @@ def user_dict(row):
 
 def ride_dict(conn, row):
     ride = {k: row[k] for k in row.keys()}
+    # Contract API: câmpurile de rută sunt mereu prezente, null dacă
+    # necunoscute (în DB, distance_km = 0 înseamnă necunoscută).
+    for field in ("pickup_lat", "pickup_lng", "dropoff_lat", "dropoff_lng",
+                  "duration_min"):
+        ride.setdefault(field, None)
+    if not ride.get("distance_km"):
+        ride["distance_km"] = None
     client = conn.execute("SELECT name, phone FROM users WHERE id = ?",
                           (row["client_id"],)).fetchone()
     ride["client_name"] = client["name"] if client else ""
@@ -262,9 +421,13 @@ def ride_dict(conn, row):
     ride["driver_phone"] = ""
     ride["driver_car"] = ""
     ride["driver_plate"] = ""
+    # Poziția șoferului acestei curse (pentru client, în polling/istoric);
+    # null cât timp cursa nu are șofer sau șoferul nu a trimis GPS.
+    ride["driver_lat"] = None
+    ride["driver_lng"] = None
     if row["driver_id"]:
         d = conn.execute(
-            """SELECT u.name, u.phone, dr.car_model, dr.plate
+            """SELECT u.name, u.phone, dr.car_model, dr.plate, dr.lat, dr.lng
                FROM users u LEFT JOIN drivers dr ON dr.user_id = u.id
                WHERE u.id = ?""", (row["driver_id"],)).fetchone()
         if d:
@@ -272,6 +435,8 @@ def ride_dict(conn, row):
             ride["driver_phone"] = d["phone"]
             ride["driver_car"] = d["car_model"] or ""
             ride["driver_plate"] = d["plate"] or ""
+            ride["driver_lat"] = d["lat"]
+            ride["driver_lng"] = d["lng"]
     return ride
 
 
@@ -647,30 +812,40 @@ class Handler(BaseHTTPRequestHandler):
         if payment not in PAYMENTS:
             raise ApiError(400, "Plată invalidă (numerar sau card).")
 
-        def coord(name):
+        def number(name):
+            """Câmp numeric opțional: absent -> None, malformat -> 400.
+
+            Valorile numeric plauzibile/neplauzibile nu se resping aici;
+            le judecă resolve_distance_duration (recalculare OSRM/fallback).
+            """
             value = body.get(name)
             if value is None:
                 return None
+            if isinstance(value, bool):
+                raise ApiError(400, f"Câmpul {name} este invalid.")
             try:
-                return float(value)
+                value = float(value)
             except (TypeError, ValueError):
-                raise ApiError(400, f"Coordonata {name} este invalidă.")
+                raise ApiError(400, f"Câmpul {name} este invalid.")
+            if not math.isfinite(value):
+                raise ApiError(400, f"Câmpul {name} este invalid.")
+            return value
 
-        p_lat, p_lng = coord("pickup_lat"), coord("pickup_lng")
-        d_lat, d_lng = coord("dropoff_lat"), coord("dropoff_lng")
+        def coord_pair(lat_name, lng_name):
+            """Pereche de coordonate validă pentru România, altfel (None, None).
 
-        distance = body.get("distance_km")
-        if distance is not None:
-            try:
-                distance = float(distance)
-            except (TypeError, ValueError):
-                raise ApiError(400, "Distanța este invalidă.")
-            if distance < 0 or distance > 500:
-                raise ApiError(400, "Distanța este invalidă.")
-        elif None not in (p_lat, p_lng, d_lat, d_lng):
-            distance = round(haversine_km(p_lat, p_lng, d_lat, d_lng), 2)
-        else:
-            distance = 0.0
+            Perechile incomplete sau din afara României sunt ignorate
+            (nu respingem cursa: adresele text rămân, prețul e cel de bază).
+            """
+            lat, lng = number(lat_name), number(lng_name)
+            if _valid_ro_pair(lat, lng):
+                return lat, lng
+            return None, None
+
+        p_lat, p_lng = coord_pair("pickup_lat", "pickup_lng")
+        d_lat, d_lng = coord_pair("dropoff_lat", "dropoff_lng")
+        client_distance = number("distance_km")
+        client_duration = number("duration_min")
 
         active = conn.execute(
             """SELECT id FROM rides WHERE client_id = ?
@@ -679,16 +854,21 @@ class Handler(BaseHTTPRequestHandler):
         if active:
             raise ApiError(409, "Aveți deja o cursă activă.")
 
+        # Distanța pe drumuri, validată/recalculată pe server (OSRM).
+        distance, duration = resolve_distance_duration(
+            p_lat, p_lng, d_lat, d_lng, client_distance, client_duration)
+
         settings = get_settings(conn)
-        price = compute_price(settings, category, distance)
+        price = compute_price(settings, category, distance or 0.0)
         cur = conn.execute(
             """INSERT INTO rides(client_id, pickup_text, dropoff_text,
                    pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
-                   category, payment, distance_km, price, status,
-                   created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?)""",
+                   category, payment, distance_km, duration_min, price,
+                   status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?)""",
             (user["id"], pickup, dropoff, p_lat, p_lng, d_lat, d_lng,
-             category, payment, distance, price, now_iso(), now_iso()))
+             category, payment, distance or 0.0, duration, price,
+             now_iso(), now_iso()))
         row = conn.execute("SELECT * FROM rides WHERE id = ?",
                            (cur.lastrowid,)).fetchone()
         return 201, {"ride": ride_dict(conn, row)}
