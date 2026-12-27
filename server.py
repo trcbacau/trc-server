@@ -23,9 +23,25 @@ Variabile de mediu:
     TRC_OSRM_URL     baza serviciului OSRM (implicit
                      https://router.project-osrm.org)
     TRC_OSRM_TIMEOUT timeout OSRM în secunde (implicit 5)
+    TRC_SMS_PROVIDER furnizor SMS OTP: "smso" activează SMSO;
+                     gol/altceva = fără SMS (cod de test în răspuns)
+    TRC_SMS_API_KEY  cheia API SMSO (din pagina Developers a contului);
+                     fără cheie, codul rămâne de test în răspuns
+    TRC_SMS_SENDER   ID-ul expeditorului SMSO (opțional; fără el,
+                     serverul ia primul expeditor din cont, de obicei
+                     numărul scurt comun gratuit)
+    TRC_SMS_API_URL  baza API SMSO (implicit https://app.smso.ro;
+                     doar pentru teste cu mock local)
+    SMS-ul adevărat se trimite DOAR cu provider=smso + cheie setată
+    și TRC_DEV oprit; altfel codul apare în răspuns (mod test),
+    ca utilizatorul să nu fie blocat înainte de configurare.
 
 Prețul cursei (calculat pe server, din distanța pe drumuri):
-    preț = fare_<categorie> + max(0, distance_km - included_km) * extra_per_km
+    preț = max(fare_<categorie>, distance_km * extra_per_km)
+    (1.2.7: tarif unic peste tot în România, implicit 4 lei/km;
+     fare_<categorie> e prețul minim al categoriei. included_km
+     rămâne în setări doar pentru compatibilitate, nu mai intră
+     în formulă.)
 rotunjit la bani (2 zecimale, jumătate în sus). Distanța acceptată:
   - coordonatele trebuie să fie perechi complete în România
     (lat 43.5–48.3, lng 20.2–29.7); perechile incomplete sau din afara
@@ -33,11 +49,11 @@ rotunjit la bani (2 zecimale, jumătate în sus). Distanța acceptată:
     text, la preț de bază;
   - distance_km trimisă de client e acceptată doar dacă e plauzibilă față
     de linia dreaptă dintre coordonate: între max(0, 0.8×linie − 0.5 km)
-    și min(250 km, 3×linie + 2 km); fără coordonate valide, distanța
+    și min(1000 km, 3×linie + 2 km); fără coordonate valide, distanța
     trimisă e ignorată (nu poate fi verificată);
   - dacă distanța lipsește sau e neplauzibilă, serverul cere ruta OSRM
     (profil driving); dacă OSRM eșuează: distanță falsă prea mică =>
-    estimare linie dreaptă × 1.3 (plafon 250 km), altfel preț de bază
+    estimare linie dreaptă × 1.3 (plafon 1000 km), altfel preț de bază
     și distance_km/duration_min null în răspuns.
 """
 
@@ -51,6 +67,7 @@ import secrets
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -68,10 +85,10 @@ SESSION_TTL_SECONDS = 30 * 24 * 3600  # sesiunea e valabilă 30 de zile
 CATEGORIES = ("econom", "standard", "vip")
 PAYMENTS = ("numerar", "card")
 
-# Validarea coordonatelor / distanței (zona de lucru: județul Bacău).
+# Validarea coordonatelor / distanței (zona de lucru: toată România).
 RO_LAT_MIN, RO_LAT_MAX = 43.5, 48.3    # limite plauzibile pentru România
 RO_LNG_MIN, RO_LNG_MAX = 20.2, 29.7
-MAX_DISTANCE_KM = 250.0        # plafon rezonabil pentru o cursă în județ
+MAX_DISTANCE_KM = 1000.0       # plafon rezonabil pentru o cursă în România
 ROAD_FACTOR = 1.3              # estimare drum ≈ linie dreaptă × factor
 MAX_DURATION_MIN = 600.0       # durată plauzibilă maximă (10 ore)
 
@@ -86,13 +103,78 @@ try:
 except ValueError:
     OSRM_TIMEOUT = 5.0
 
+# SMS OTP (SMSO). Inactiv fără provider + cheie sau în modul DEV:
+# atunci codul de test apare în răspuns, ca până acum.
+SMS_PROVIDER = os.environ.get("TRC_SMS_PROVIDER", "").strip().lower()
+SMS_API_KEY = os.environ.get("TRC_SMS_API_KEY", "").strip()
+SMS_SENDER = os.environ.get("TRC_SMS_SENDER", "").strip()
+SMS_API_BASE = os.environ.get(
+    "TRC_SMS_API_URL", "https://app.smso.ro").rstrip("/")
+SMS_TIMEOUT = 15.0
+_sms_sender_cache = None
+
+
+def sms_enabled():
+    """SMS adevărat doar configurat complet și în afara modului DEV."""
+    return (not DEV_MODE) and SMS_PROVIDER == "smso" and bool(SMS_API_KEY)
+
+
+def phone_e164(phone):
+    """07xxxxxxxx -> +407xxxxxxxx; +40... rămâne; altfel +<cifre>."""
+    if phone.startswith("+"):
+        return phone
+    if phone.startswith("0"):
+        return "+40" + phone[1:]
+    return "+" + phone
+
+
+def _sms_request(method, path, form=None):
+    data = urllib.parse.urlencode(form).encode() if form else None
+    req = urllib.request.Request(SMS_API_BASE + path, data=data,
+                                 method=method)
+    req.add_header("X-Authorization", SMS_API_KEY)
+    req.add_header("X-Source-App", "TRC/1.0")
+    if data:
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    with urllib.request.urlopen(req, timeout=SMS_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+
+
+def sms_sender_id():
+    """Expeditorul configurat sau primul din cont (număr scurt comun)."""
+    global _sms_sender_cache
+    if SMS_SENDER:
+        return SMS_SENDER
+    if _sms_sender_cache:
+        return _sms_sender_cache
+    senders = _sms_request("GET", "/api/v1/senders")
+    if isinstance(senders, list) and senders:
+        _sms_sender_cache = str(senders[0].get("id"))
+        return _sms_sender_cache
+    raise RuntimeError("contul SMSO nu are niciun expeditor")
+
+
+def send_otp_sms(phone, code):
+    """Trimite codul prin SMSO. Ridică excepție la eșec (fără cod/cheie
+    în mesaj sau log)."""
+    body = f"Codul tău TRC este {code}. Nu-l spune nimănui."
+    result = _sms_request("POST", "/api/v1/send", {
+        "to": phone_e164(phone),
+        "sender": sms_sender_id(),
+        "body": body,
+        "type": "otp",
+        "remove_special_chars": "1",
+    })
+    if not (isinstance(result, dict) and result.get("status") == 200):
+        raise RuntimeError("furnizorul SMS a respins trimiterea")
+
 DEFAULT_SETTINGS = {
-    # Prețul de bază pe categorie (include primii `included_km` kilometri).
+    # Prețul minim pe categorie; peste el, tariful pe kilometru.
     "fare_econom": 8.60,
     "fare_standard": 9.70,
     "fare_vip": 9.70,
-    "included_km": 2.0,
-    "extra_per_km": 2.50,       # lei pentru fiecare km peste cei incluși
+    "included_km": 0.0,         # nefolosit din 1.2.7 (compatibilitate)
+    "extra_per_km": 4.00,       # tarif unic: 4 lei/km, toată România
     "commission_percent": 18.0,  # comisionul firmei, în procente
 }
 
@@ -312,6 +394,13 @@ def init_db():
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
                          (key, value))
+        # 1.2.7: tariful vechi implicit (2,50 lei/km peste primii 2 km)
+        # devine tariful unic decis de Lal: 4 lei/km. Doar valoarea
+        # implicită veche e migrată; o valoare schimbată din Admin
+        # (alta decât 2,50) rămâne neatinsă.
+        conn.execute(
+            "UPDATE settings SET value = 4.0 "
+            "WHERE key = 'extra_per_km' AND value = 2.5")
         conn.commit()
     finally:
         conn.close()
@@ -325,9 +414,10 @@ def get_settings(conn):
 
 
 def compute_price(settings, category, distance_km):
+    # 1.2.7: preț = max(minimul categoriei, km × tarif), tarif unic
+    # peste tot în România (implicit 4 lei/km, din Admin).
     base = settings[f"fare_{category}"]
-    extra_km = max(0.0, distance_km - settings["included_km"])
-    return money(base + extra_km * settings["extra_per_km"])
+    return money(max(base, max(0.0, distance_km) * settings["extra_per_km"]))
 
 
 # ------------------------------------------------- distanță reală pe drumuri
@@ -587,7 +677,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "GET" and path in ("/", "/api/health"):
             return 200, {"ok": True, "service": "TRC", "version": "1.0.2",
-                         "dev_mode": DEV_MODE, "time": now_iso()}
+                         "dev_mode": DEV_MODE, "sms_enabled": sms_enabled(),
+                         "time": now_iso()}
 
         if method == "POST" and path == "/api/auth/request-code":
             return self.auth_request_code(conn, body)
@@ -684,13 +775,26 @@ class Handler(BaseHTTPRequestHandler):
             (phone, role, otp_hash(phone, role, code),
              time.time() + OTP_TTL_SECONDS))
 
-        # TODO etapa următoare: trimiterea codului prin SMS (furnizor SMS).
+        if sms_enabled():
+            try:
+                send_otp_sms(phone, code)
+            except Exception:
+                # Fără cod/cheie în log; codul neexpediat se invalidează.
+                conn.execute(
+                    "DELETE FROM otp_codes WHERE phone = ? AND role = ?",
+                    (phone, role))
+                print("SMS OTP: trimiterea a eșuat", flush=True)
+                raise ApiError(502, "Nu am putut trimite codul prin SMS. "
+                                    "Verificați numărul și încercați din nou.")
+            return 200, {"ok": True,
+                         "message": "Codul a fost trimis prin SMS."}
+        # Mod test (DEV sau SMS neconfigurat): codul apare în răspuns,
+        # ca până acum, ca utilizatorul să nu fie blocat.
         payload = {"ok": True,
                    "message": "Codul de autentificare a fost trimis."}
-        if DEV_MODE:
-            payload["dev_code"] = code
-            payload["message"] = ("DEV: codul este întors în răspuns "
-                                  "(nu se trimite SMS încă).")
+        payload["dev_code"] = code
+        payload["message"] = ("DEV: codul este întors în răspuns "
+                              "(nu se trimite SMS încă).")
         return 200, payload
 
     def auth_verify(self, conn, body):
