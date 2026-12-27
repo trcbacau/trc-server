@@ -174,7 +174,10 @@ DEFAULT_SETTINGS = {
     "fare_standard": 9.70,
     "fare_vip": 9.70,
     "included_km": 0.0,         # nefolosit din 1.2.7 (compatibilitate)
-    "extra_per_km": 4.00,       # tarif unic: 4 lei/km, toată România
+    "extra_per_km": 4.00,       # compatibilitate (tariful Standard)
+    "rate_econom": 3.30,        # 1.3.6: Econom+ 3,30 lei/km (decis de Lal)
+    "rate_standard": 4.00,      # Standard 4,00 lei/km
+    "rate_vip": 5.00,           # VIP 5,00 lei/km
     "commission_percent": 18.0,  # comisionul firmei, în procente
 }
 
@@ -391,7 +394,16 @@ def init_db():
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_msg "
             "ON messages(ride_id, sender_id, client_msg_id) "
             "WHERE client_msg_id IS NOT NULL")
+        # 1.3.6: dacă Admin schimbase tariful unic vechi (altul decât
+        # implicitul 4,00), îl păstrăm pe toate categoriile, ca să nu
+        # pierdem valoarea lui; altfel intră tarifele noi pe categorie.
+        existing = {r[0]: r[1] for r in
+                    conn.execute("SELECT key, value FROM settings")}
+        old_rate = existing.get("extra_per_km")
         for key, value in DEFAULT_SETTINGS.items():
+            if (key.startswith("rate_") and key not in existing
+                    and old_rate is not None and old_rate != 4.0):
+                value = old_rate
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
                          (key, value))
         # 1.2.7: tariful vechi implicit (2,50 lei/km peste primii 2 km)
@@ -414,10 +426,11 @@ def get_settings(conn):
 
 
 def compute_price(settings, category, distance_km):
-    # 1.2.7: preț = max(minimul categoriei, km × tarif), tarif unic
-    # peste tot în România (implicit 4 lei/km, din Admin).
+    # 1.3.6: preț = max(minimul categoriei, km × tarif categorie):
+    # Econom+ 3,30 / Standard 4,00 / VIP 5,00 lei/km, toată România.
     base = settings[f"fare_{category}"]
-    return money(max(base, max(0.0, distance_km) * settings["extra_per_km"]))
+    rate = settings.get(f"rate_{category}", settings["extra_per_km"])
+    return money(max(base, max(0.0, distance_km) * rate))
 
 
 # ------------------------------------------------- distanță reală pe drumuri
