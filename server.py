@@ -1116,7 +1116,10 @@ class Handler(BaseHTTPRequestHandler):
 
         elif action == "cancel":
             if user["role"] == "client" and row["client_id"] == user["id"]:
-                if status not in ("requested", "accepted", "arrived"):
+                # 1.3.8: clientul poate anula în toate stările cursei,
+                # inclusiv în cursă (cererea lui Lal, 2026-12-28).
+                if status not in ("requested", "accepted", "arrived",
+                                  "in_progress"):
                     raise ApiError(409, "Cursa nu mai poate fi anulată.")
                 conn.execute(
                     """UPDATE rides SET status = 'cancelled', updated_at = ?
