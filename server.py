@@ -80,6 +80,10 @@ DEV_MODE = os.environ.get("TRC_DEV") == "1"
 SECRET = os.environ.get("TRC_SECRET", "trc-secret-de-dezvoltare")
 ADMIN_PHONES = {p.strip() for p in os.environ.get("TRC_ADMIN_PHONES", "").split(",") if p.strip()}
 
+# Tokenul PUBLIC Mapbox (de client, pk.*): aplicația îl ia la pornire de la
+# GET /api/config, ca să nu fie în APK/repo. Valoarea NU se loghează nicăieri.
+MAPBOX_TOKEN = os.environ.get("MAPBOX_TOKEN", "").strip()
+
 OTP_TTL_SECONDS = 300          # codul OTP e valabil 5 minute
 SESSION_TTL_SECONDS = 30 * 24 * 3600  # sesiunea e valabilă 30 de zile
 CATEGORIES = ("econom", "standard", "vip")
@@ -691,7 +695,14 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path in ("/", "/api/health"):
             return 200, {"ok": True, "service": "TRC", "version": "1.0.2",
                          "dev_mode": DEV_MODE, "sms_enabled": sms_enabled(),
+                         "mapbox_configured": bool(MAPBOX_TOKEN),
                          "time": now_iso()}
+
+        # Public, fără autentificare: tokenul Mapbox e public (de client),
+        # aplicația îl ia de aici la pornire. Nu logăm valoarea.
+        if method == "GET" and path == "/api/config":
+            return 200, {"mapbox_token": MAPBOX_TOKEN,
+                         "mapbox_configured": bool(MAPBOX_TOKEN)}
 
         if method == "POST" and path == "/api/auth/request-code":
             return self.auth_request_code(conn, body)
