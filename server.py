@@ -1136,7 +1136,9 @@ class Handler(BaseHTTPRequestHandler):
                     """UPDATE rides SET status = 'cancelled', updated_at = ?
                        WHERE id = ?""", (now_iso(), ride_id))
             elif user["role"] == "sofer" and row["driver_id"] == user["id"]:
-                if status not in ("accepted", "arrived"):
+                # 1.7.4 (Lal, 2026-12-30): șoferul are buton „Anulează
+                # comanda” în toate etapele cursei, inclusiv în cursă.
+                if status not in ("accepted", "arrived", "in_progress"):
                     raise ApiError(409, "Cursa nu mai poate fi anulată.")
                 # Șoferul renunță: cursa revine la cereri, pentru alt șofer.
                 conn.execute(
