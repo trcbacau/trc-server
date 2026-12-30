@@ -307,6 +307,10 @@ def _migrate_rides_columns(conn):
         "dropoff_lat": "REAL", "dropoff_lng": "REAL",
         "distance_km": "REAL NOT NULL DEFAULT 0",
         "duration_min": "REAL",
+        # 1.7.5: de câte ori a anulat un șofer cursa (clientul trebuie
+        # anunțat, chiar dacă a ratat starea „acceptată” cât a comutat
+        # între aplicații pe același telefon).
+        "driver_cancel_count": "INTEGER NOT NULL DEFAULT 0",
     }
     for name, decl in additions.items():
         if name not in columns:
@@ -363,6 +367,7 @@ def init_db():
                 payment TEXT NOT NULL,
                 distance_km REAL NOT NULL DEFAULT 0,
                 duration_min REAL,
+                driver_cancel_count INTEGER NOT NULL DEFAULT 0,
                 price REAL NOT NULL,
                 commission REAL NOT NULL DEFAULT 0,
                 tip REAL NOT NULL DEFAULT 0,
@@ -538,6 +543,9 @@ def ride_dict(conn, row, viewer=None):
         ride.setdefault(field, None)
     if not ride.get("distance_km"):
         ride["distance_km"] = None
+    # 1.7.5: contorul anulărilor de șofer e mereu prezent (0 = niciuna),
+    # ca clientul să poată anunța „Șoferul a anulat. Căutăm alt șofer.”
+    ride["driver_cancel_count"] = ride.get("driver_cancel_count") or 0
     client = conn.execute("SELECT name, phone FROM users WHERE id = ?",
                           (row["client_id"],)).fetchone()
     ride["client_name"] = client["name"] if client else ""
@@ -1140,10 +1148,18 @@ class Handler(BaseHTTPRequestHandler):
                 # comanda” în toate etapele cursei, inclusiv în cursă.
                 if status not in ("accepted", "arrived", "in_progress"):
                     raise ApiError(409, "Cursa nu mai poate fi anulată.")
-                # Șoferul renunță: cursa revine la cereri, pentru alt șofer.
+                # Șoferul renunță: cursa revine la cereri, pentru alt
+                # șofer. 1.7.5: contorul crește, ca clientul să fie
+                # anunțat la următoarea verificare, chiar dacă nu a
+                # văzut niciodată starea „acceptată” (Lal, 2026-12-30:
+                # „clientul nu a primit notificare. Apare doar acel
+                # panou” de căutare).
                 conn.execute(
                     """UPDATE rides SET driver_id = NULL, status = 'requested',
-                           updated_at = ? WHERE id = ?""", (now_iso(), ride_id))
+                           driver_cancel_count =
+                               COALESCE(driver_cancel_count, 0) + 1,
+                           updated_at = ? WHERE id = ?""",
+                    (now_iso(), ride_id))
             else:
                 raise ApiError(403, "Nu puteți anula această cursă.")
 
