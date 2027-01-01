@@ -723,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/me":
             return 200, {"user": user_dict(user)}
         if method == "GET" and path == "/api/state":
-            return self.state(conn, user)
+            return self.state(conn, user, query)
 
         if method == "PUT" and path == "/api/driver/profile":
             return self.driver_profile(conn, user, body)
@@ -883,9 +883,10 @@ class Handler(BaseHTTPRequestHandler):
         return 200, {"token": token, "user": user_dict(user)}
 
     # -- stare (polling) ----------------------------------------------------
-    def state(self, conn, user):
+    def state(self, conn, user, query=None):
         payload = {"user": user_dict(user), "time": now_iso(),
-                   "active_ride": None, "pending_requests": []}
+                   "active_ride": None, "pending_requests": [],
+                   "nearby_drivers": []}
         if user["role"] == "client":
             row = conn.execute(
                 """SELECT * FROM rides WHERE client_id = ?
@@ -893,6 +894,7 @@ class Handler(BaseHTTPRequestHandler):
                    ORDER BY id DESC LIMIT 1""", (user["id"],)).fetchone()
             if row:
                 payload["active_ride"] = ride_dict(conn, row, user)
+            payload["nearby_drivers"] = self._nearby_drivers(conn, query)
         elif user["role"] == "sofer":
             row = conn.execute(
                 """SELECT * FROM rides WHERE driver_id = ?
@@ -910,6 +912,44 @@ class Handler(BaseHTTPRequestHandler):
                     payload["pending_requests"] = [ride_dict(conn, r, user) for r in rows]
             payload["driver"] = self._driver_row(conn, user["id"])
         return 200, payload
+
+    def _nearby_drivers(self, conn, query):
+        """1.9.2 (Lal 2027-01-01 16:10: „nu vad soferii pe
+        harta. Am lasat deschis telefonul de acasa cu app
+        Sofer si nu-l vad pe harta”): soferul online isi
+        trimitea GPS-ul la server, dar niciun raspuns catre
+        client nu-l continea, deci Clientul nu avea ce
+        desena. Acum /api/state da clientului soferii
+        online cu GPS proaspat (sub 60 s), doar id + pozitie
+        — fara telefon, fara nume (regula lui Lal ramane).
+        Daca clientul isi trimite pozitia (?lat=&lng=),
+        doar cei din 25 km; altfel toti cei proaspeti."""
+        from datetime import timedelta
+        fresh = (datetime.now(timezone.utc)
+                 - timedelta(seconds=60)).isoformat(timespec="seconds")
+        rows = conn.execute(
+            """SELECT dr.user_id AS id, dr.lat, dr.lng,
+                      dr.location_updated_at
+               FROM drivers dr
+               WHERE dr.online = 1 AND dr.lat IS NOT NULL
+                 AND dr.lng IS NOT NULL
+                 AND dr.location_updated_at >= ?
+               ORDER BY dr.location_updated_at DESC LIMIT 50""",
+            (fresh,)).fetchall()
+        clat = clng = None
+        try:
+            clat = float((query or {}).get("lat", [None])[0])
+            clng = float((query or {}).get("lng", [None])[0])
+        except (TypeError, ValueError):
+            clat = clng = None
+        out = []
+        for r in rows:
+            if clat is not None and clng is not None and \
+                    haversine_km(clat, clng, r["lat"], r["lng"]) > 25:
+                continue
+            out.append({"id": r["id"], "lat": r["lat"], "lng": r["lng"],
+                        "location_updated_at": r["location_updated_at"]})
+        return out
 
     def _driver_row(self, conn, user_id):
         row = conn.execute(DRIVER_SELECT + " AND u.id = ?", (user_id,)).fetchone()
